@@ -774,6 +774,11 @@ runs:
           
           # Determine which SUSFS ref to use
           KERNEL_KEY="${{ env.ANDROID_VER }}-${{ env.KERNEL_VER }}"
+          if [ "${{ inputs.ksu_type }}" = "KSUN" ] && [ -n "$SUSFS_INPUT" ]; then
+            # pershoot dev-susfs needs the current (v2.4.0+) SUSFS kernel side; older pins break it.
+            echo "::warning::Ignoring SUSFS ref '$SUSFS_INPUT' for KSUN; using branch head to match dev-susfs"
+            SUSFS_INPUT=""
+          fi
           if [ -z "$SUSFS_INPUT" ]; then
             # use kernel-specific default
             SUSFS_BRANCH="${DEFAULT_SUSFS[$KERNEL_KEY]:-gki-android15-6.6}"
@@ -923,10 +928,9 @@ runs:
         if [ "${{ env.OP_SUSFS }}" = "true" ]; then
           # pershoot/KernelSU-Next "dev-susfs" = maintained SUSFS-integrated branch (matches SUSFS v2.4.0).
           # "next-susfs" is frozen at Oct 2025 (SUSFS v1.5.12 era) and will NOT build against v2.4.0.
-          case "$KSU_INPUT" in
-            ""|next-susfs) KSU_REF="dev-susfs" ;;
-            *)             KSU_REF="$KSU_INPUT" ;;
-          esac
+          # build.yml resolves ksu_options (e.g. "dev") to a commit of the plain branch, which has
+          # no SUSFS support. Always set up dev-susfs; honour the input only if it lies on dev-susfs.
+          KSU_REF="dev-susfs"
           SETUP_URL="$RAW_GH/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh"
         else
           KSU_REF="$KSU_INPUT"
@@ -939,6 +943,17 @@ runs:
           curl --fail --location --proto '=https' -LSs "$SETUP_URL" | bash -
         fi
         [ -d KernelSU-Next/kernel ] || { echo "::error::KernelSU-Next was not set up"; exit 1; }
+        if [ "${{ env.OP_SUSFS }}" = "true" ]; then
+          if [ -n "$KSU_INPUT" ] && [ "$KSU_INPUT" != "dev-susfs" ] && [ "$KSU_INPUT" != "next-susfs" ]; then
+            if git -C KernelSU-Next show "$KSU_INPUT:kernel/Kconfig" 2>/dev/null | grep -q "config KSU_SUSFS"; then
+              git -C KernelSU-Next checkout -q "$KSU_INPUT"
+              echo "Pinned dev-susfs commit: $KSU_INPUT"
+            else
+              echo "::warning::KSU ref '$KSU_INPUT' is not on dev-susfs (no SUSFS support); using dev-susfs HEAD instead"
+            fi
+          fi
+          grep -q "config KSU_SUSFS" KernelSU-Next/kernel/Kconfig || { echo "::error::Checked-out KernelSU-Next has no KSU_SUSFS support"; exit 1; }
+        fi
         [ -e common/drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
 
         git submodule update --init --recursive
