@@ -918,13 +918,28 @@ runs:
         cd "$KERNEL_PLATFORM_FOLDER"
         echo "Adding KernelSU Next..."
         KSU_INPUT="${{ inputs.ksu_branch_or_hash }}"
+        # Full raw-GitHub host is built from parts so a copy/paste can't strip "raw." again.
+        RAW_GH="https://raw.""githubusercontent.com"
         if [ "${{ env.OP_SUSFS }}" = "true" ]; then
-          curl --fail --location --proto '=https' -LSs "https://githubusercontent.com" | bash -s next-susfs
-        elif [ -z "$KSU_INPUT" ]; then
-          curl --fail --location --proto '=https' -LSs "https://githubusercontent.com" | bash -
+          # pershoot/KernelSU-Next "dev-susfs" = maintained SUSFS-integrated branch (matches SUSFS v2.4.0).
+          # "next-susfs" is frozen at Oct 2025 (SUSFS v1.5.12 era) and will NOT build against v2.4.0.
+          case "$KSU_INPUT" in
+            ""|next-susfs) KSU_REF="dev-susfs" ;;
+            *)             KSU_REF="$KSU_INPUT" ;;
+          esac
+          SETUP_URL="$RAW_GH/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh"
         else
-          curl --fail --location --proto '=https' -LSs "https://githubusercontent.com" | bash -s "$KSU_INPUT"
+          KSU_REF="$KSU_INPUT"
+          SETUP_URL="$RAW_GH/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh"
         fi
+        echo "setup.sh: $SETUP_URL  ref: ${KSU_REF:-<latest tag>}"
+        if [ -n "$KSU_REF" ]; then
+          curl --fail --location --proto '=https' -LSs "$SETUP_URL" | bash -s "$KSU_REF"
+        else
+          curl --fail --location --proto '=https' -LSs "$SETUP_URL" | bash -
+        fi
+        [ -d KernelSU-Next/kernel ] || { echo "::error::KernelSU-Next was not set up"; exit 1; }
+        [ -e common/drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
 
         git submodule update --init --recursive
         cd KernelSU-Next/kernel
@@ -965,6 +980,9 @@ runs:
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_KSU=y
         CONFIG_KSU_KPROBES_HOOK=n
+        CONFIG_KSU_SAMSUNG_KDP=n
+        CONFIG_KSU_SAMSUNG_RKP=n
+        CONFIG_KSU_SAMSUNG_DEFEX=n
         EOF
         
         echo "KSUN" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
@@ -1126,7 +1144,7 @@ runs:
               patch -p1 --forward < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
             fi
             ;;
-                    "v2.2.0"|"v2.3.0"|"v2.4.0")
+          "v2.2.0"|"v2.3.0"|"v2.4.0")
             if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
               echo "Using pre-integrated next-susfs branch; skipping KernelSU-side SUSFS patches."
             else
@@ -1174,7 +1192,7 @@ runs:
         }
 
         # 1. Clean any stale reject or backup files
-        find . -name "*.rej" -o -name "*.orig" -delete
+        find . \( -name "*.rej" -o -name "*.orig" \) -delete
 
         # 2. Try applying MAIN_PATCH cleanly
         if can_apply "$MAIN_PATCH"; then
@@ -1570,6 +1588,7 @@ runs:
         else
             patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/unicode_bypass_fix_6.1+.patch"
         fi
+        echo "::endgroup::"
 
     - name: Add Tmpfs Support
       shell: bash
@@ -2032,12 +2051,17 @@ runs:
           scripts/config --file "$OUT/.config" -d OPLUS_NFC
         fi
 
+        # ---- NetHunter USB Wi-Fi (built into Image) ----
+        # WARNING: stock GKI android14-6.1 does NOT build cfg80211/mac80211; the vendor ships its own
+        # cfg80211.ko for the internal Qualcomm Wi-Fi. Building CFG80211=y into Image can stop that
+        # module (and internal Wi-Fi) from loading. Check on the phone first:
+        #   su -c 'lsmod | grep -E "cfg80211|mac80211"; ls /vendor_dlkm/lib/modules /vendor/lib/modules 2>/dev/null | grep -E "cfg80211|mac80211"'
+        # Flip to true only after a root-only build boots fine.
+        NETHUNTER_WIFI=false
+        if [ "$NETHUNTER_WIFI" = "true" ]; then
         scripts/config --file "$OUT/.config" \
           -e CFG80211 \
-          -e CFG80211_WEXT \
           -e MAC80211 \
-          -e MAC80211_MESH \
-          -e USB_NET_DRIVERS \
           -e WLAN \
           -e WLAN_VENDOR_ATH \
           -e ATH_COMMON \
@@ -2065,9 +2089,12 @@ runs:
           -e RT2X00_LIB \
           -e RT2X00_LIB_FIRMWARE \
           -e RT2X00_LIB_CRYPTO \
-          -e BT \
-          -e BT_HCIBTUSB
-          
+          -e MT7601U \
+          -e WLAN_VENDOR_REALTEK \
+          -e RTL8XXXU \
+          -e RTL8187
+        fi
+
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
         
         KCFLAGS="$KCFLAGS -Wno-error -pipe ${KCFLAGS_EXTRA}"
@@ -2424,7 +2451,7 @@ runs:
           
           if [ "$KSU_SHA" != "unknown" ]; then
             if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
-              echo "| **KSUN Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/KernelSU-Next/KernelSU-Next/commit/$KSU_SHA) |"
+              echo "| **KSUN Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/$( [ "${{ env.OP_SUSFS }}" = true ] && echo pershoot || echo KernelSU-Next )/KernelSU-Next/commit/$KSU_SHA) |"
             else
               echo "| **KSU Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/tiann/KernelSU/commit/$KSU_SHA) |"
             fi
